@@ -1,6 +1,6 @@
 // Fly Brain Bridge - lets an external fly-connectome simulation (fly_dash.py live) play levels.
 //
-// Per frame:   mod --"F dt_ms pct f0..f12"--> server --"A 0|1"--> mod presses / releases jump
+// Per frame:   mod --"F dt_ms pct f0..f4"--> server --"A 0|1"--> mod presses / releases jump
 // Per attempt: mod --"HELLO id stars name"--> server --"BEST n"--> (fly's best % on this level)
 //              mod --"E dead|won pct reward"--> server --"OK"
 //
@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "net.hpp"
@@ -31,6 +33,7 @@ namespace {
 constexpr float kUnitsPerBlock = 30.f;
 constexpr float kLookAheadSeconds = 0.67f;  // same "horizon" the simulator in fly_dash.py uses
 constexpr int kReplyTimeoutMs = 15000;      // the brain can be slow on big connectomes
+constexpr int kChannels = 13;               // number of senses sent to the brain (must match CHAN_NAMES in fly_dash.py)
 
 struct Box {
     float l, r, b, t;  // left, right, bottom, top in GD units
@@ -38,12 +41,12 @@ struct Box {
 
 struct Fly {
     FlyNet net;
-    std::vector<Box> hazards;  // spikes, saws, animated hazards, ... sorted by l
-    std::vector<Box> solids;   // solid blocks                         sorted by l
-    std::vector<Box> pads;     // jump / gravity / spider pads         sorted by l
-    std::vector<Box> orbs;     // jump / gravity / dash orbs            sorted by l
-    std::vector<Box> portals;  // mode / gravity / size portals         sorted by l
-    std::vector<Box> slopes;   // sloped surfaces                       sorted by l
+    std::vector<Box> hazards;  // spikes, saws, animated hazards  sorted by l
+    std::vector<Box> solids;   // blocks
+    std::vector<Box> slopes;   // ramps
+    std::vector<Box> pads;     // jump / gravity / red / spider pads
+    std::vector<Box> rings;    // orbs of every kind
+    std::vector<Box> portals;  // mode, gravity, size, mirror, dual ... portals
 
     bool started = false;  // HELLO sent for this attempt
     bool ended = false;    // death / completion already reported
@@ -63,17 +66,68 @@ T setting(char const* key) {
 
 bool enabled() { return setting<bool>("enabled"); }
 
+// Connecting happens on a background thread: on Windows a refused connection can take ~2 seconds, which
+// would freeze the game every few seconds whenever the fly server isn't running.
+struct ConnState {
+    std::atomic<bool> connecting{false};
+    std::mutex mtx;
+    FlyNet pending;  // filled by the background thread, then taken by the game thread
+    bool ready = false;
+    std::chrono::steady_clock::time_point lastTry{};
+};
+
+ConnState& conn() {
+    static ConnState* s = new ConnState();  // intentionally never destroyed (a detached thread may still use it)
+    return *s;
+}
+
 bool connectIfNeeded() {
     if (g.net.connected()) return true;
-    auto now = std::chrono::steady_clock::now();
-    if (now - g.lastConnectTry < std::chrono::seconds(3)) return false;
-    g.lastConnectTry = now;
-    if (g.net.connect(setting<std::string>("host"), static_cast<int>(setting<int64_t>("port")))) {
-        log::info("Connected to the fly server");
-        Notification::create("Fly connected", NotificationIcon::Success, 1.f)->show();
-        return true;
+    ConnState& c = conn();
+    {
+        std::lock_guard<std::mutex> lk(c.mtx);
+        if (c.ready) {
+            g.net.takeFrom(c.pending);
+            c.ready = false;
+            if (g.net.connected()) {
+                log::info("Connected to the fly server");
+                Notification::create("Fly connected", NotificationIcon::Success, 1.f)->show();
+                return true;
+            }
+        }
     }
+    auto now = std::chrono::steady_clock::now();
+    if (c.connecting.load() || now - c.lastTry < std::chrono::seconds(5)) return false;
+    c.lastTry = now;
+    c.connecting = true;
+    std::string host = setting<std::string>("host");
+    int port = static_cast<int>(setting<int64_t>("port"));
+    std::thread([host, port, &c] {
+        FlyNet n;
+        if (n.connect(host, port)) {
+            std::lock_guard<std::mutex> lk(c.mtx);
+            c.pending.takeFrom(n);
+            c.ready = true;
+        }
+        c.connecting = false;
+    }).detach();
     return false;
+}
+
+// Lockstep forces every frame to advance exactly 1/fps seconds of game time. If the game draws frames faster
+// than that, the level plays too fast, so wait until the frame's real-time slot is over (slower is fine).
+void paceFrame(int fps) {
+    using clk = std::chrono::steady_clock;
+    static clk::time_point next = clk::now();
+    auto step = std::chrono::duration_cast<clk::duration>(std::chrono::duration<double>(1.0 / fps));
+    auto now = clk::now();
+    if (now > next + std::chrono::milliseconds(250)) next = now;  // fell far behind (loading, pause): don't catch up
+    next += step;
+    if (now < next) {
+        auto coarse = next - std::chrono::milliseconds(2);
+        if (now < coarse) std::this_thread::sleep_for(coarse - now);
+        while (clk::now() < next) {}  // spin the last ~2 ms for accuracy
+    }
 }
 
 void dropConnection(char const* why) {
@@ -98,129 +152,174 @@ bool isPlayable(PlayLayer* pl) {
 
 // ---- level geometry cache (built once per level load) ------------------------------------------------
 
-template <class... Types>
-bool objectIs(GameObject* obj, Types... types) {
-    const auto type = obj->m_objectType;
-    return ((type == types) || ...);
+bool isPad(GameObjectType t) {
+    switch (t) {
+        case GameObjectType::YellowJumpPad:
+        case GameObjectType::PinkJumpPad:
+        case GameObjectType::GravityPad:
+        case GameObjectType::RedJumpPad:
+        case GameObjectType::SpiderPad:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isRing(GameObjectType t) {
+    switch (t) {
+        case GameObjectType::YellowJumpRing:
+        case GameObjectType::PinkJumpRing:
+        case GameObjectType::GravityRing:
+        case GameObjectType::GreenRing:
+        case GameObjectType::DropRing:
+        case GameObjectType::RedJumpRing:
+        case GameObjectType::CustomRing:
+        case GameObjectType::DashRing:
+        case GameObjectType::GravityDashRing:
+        case GameObjectType::SpiderOrb:
+        case GameObjectType::TeleportOrb:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isPortal(GameObjectType t) {
+    switch (t) {
+        case GameObjectType::InverseGravityPortal:
+        case GameObjectType::NormalGravityPortal:
+        case GameObjectType::ShipPortal:
+        case GameObjectType::CubePortal:
+        case GameObjectType::InverseMirrorPortal:
+        case GameObjectType::NormalMirrorPortal:
+        case GameObjectType::BallPortal:
+        case GameObjectType::RegularSizePortal:
+        case GameObjectType::MiniSizePortal:
+        case GameObjectType::UfoPortal:
+        case GameObjectType::DualPortal:
+        case GameObjectType::SoloPortal:
+        case GameObjectType::WavePortal:
+        case GameObjectType::RobotPortal:
+        case GameObjectType::TeleportPortal:
+        case GameObjectType::SpiderPortal:
+        case GameObjectType::SwingPortal:
+        case GameObjectType::GravityTogglePortal:
+            return true;
+        default:
+            return false;
+    }
 }
 
 void buildCache(PlayLayer* pl) {
     g.hazards.clear();
     g.solids.clear();
-    g.pads.clear();
-    g.orbs.clear();
-    g.portals.clear();
     g.slopes.clear();
+    g.pads.clear();
+    g.rings.clear();
+    g.portals.clear();
     if (!pl->m_objects) return;
-
     for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
         if (!obj) continue;
-        const auto type = obj->m_objectType;
+        auto type = obj->m_objectType;
+        std::vector<Box>* dst = nullptr;
+        if (type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard) dst = &g.hazards;
+        else if (type == GameObjectType::Solid) dst = &g.solids;
+        else if (type == GameObjectType::Slope) dst = &g.slopes;
+        else if (isPad(type)) dst = &g.pads;
+        else if (isRing(type)) dst = &g.rings;
+        else if (isPortal(type)) dst = &g.portals;
+        if (!dst) continue;
         CCRect r = obj->getObjectRect();
-        Box box{r.getMinX(), r.getMaxX(), r.getMinY(), r.getMaxY()};
-
-        if (objectIs(obj, GameObjectType::Hazard, GameObjectType::AnimatedHazard,
-                     GameObjectType::CollisionObject)) {
-            g.hazards.push_back(box);
-        }
-        if (type == GameObjectType::Solid) g.solids.push_back(box);
-        if (objectIs(obj, GameObjectType::YellowJumpPad, GameObjectType::PinkJumpPad,
-                     GameObjectType::RedJumpPad, GameObjectType::GravityPad,
-                     GameObjectType::SpiderPad)) {
-            g.pads.push_back(box);
-        }
-        if (objectIs(obj, GameObjectType::YellowJumpRing, GameObjectType::PinkJumpRing,
-                     GameObjectType::RedJumpRing, GameObjectType::GravityRing,
-                     GameObjectType::GreenRing, GameObjectType::DropRing,
-                     GameObjectType::CustomRing, GameObjectType::DashRing,
-                     GameObjectType::GravityDashRing, GameObjectType::SpiderOrb,
-                     GameObjectType::TeleportOrb)) {
-            g.orbs.push_back(box);
-        }
-        if (objectIs(obj, GameObjectType::CubePortal, GameObjectType::ShipPortal,
-                     GameObjectType::BallPortal, GameObjectType::UfoPortal,
-                     GameObjectType::WavePortal, GameObjectType::RobotPortal,
-                     GameObjectType::SpiderPortal, GameObjectType::SwingPortal,
-                     GameObjectType::DualPortal, GameObjectType::SoloPortal,
-                     GameObjectType::RegularSizePortal, GameObjectType::MiniSizePortal,
-                     GameObjectType::InverseMirrorPortal, GameObjectType::NormalMirrorPortal,
-                     GameObjectType::TeleportPortal, GameObjectType::InverseGravityPortal,
-                     GameObjectType::NormalGravityPortal, GameObjectType::GravityTogglePortal)) {
-            g.portals.push_back(box);
-        }
-        if (type == GameObjectType::Slope) g.slopes.push_back(box);
+        dst->push_back(Box{r.getMinX(), r.getMaxX(), r.getMinY(), r.getMaxY()});
     }
-
     auto byLeft = [](Box const& a, Box const& b) { return a.l < b.l; };
-    std::sort(g.hazards.begin(), g.hazards.end(), byLeft);
-    std::sort(g.solids.begin(), g.solids.end(), byLeft);
-    std::sort(g.pads.begin(), g.pads.end(), byLeft);
-    std::sort(g.orbs.begin(), g.orbs.end(), byLeft);
-    std::sort(g.portals.begin(), g.portals.end(), byLeft);
-    std::sort(g.slopes.begin(), g.slopes.end(), byLeft);
-    log::info("Fly cache: {} hazards, {} solids, {} pads, {} orbs, {} portals, {} slopes",
-              g.hazards.size(), g.solids.size(), g.pads.size(), g.orbs.size(),
-              g.portals.size(), g.slopes.size());
+    for (auto* v : {&g.hazards, &g.solids, &g.slopes, &g.pads, &g.rings, &g.portals}) {
+        std::sort(v->begin(), v->end(), byLeft);
+    }
+    log::info("Fly cache: {} hazards, {} solids, {} slopes, {} pads, {} orbs, {} portals", g.hazards.size(),
+              g.solids.size(), g.slopes.size(), g.pads.size(), g.rings.size(), g.portals.size());
 }
 
 // ---- what the fly "sees" -------------------------------------------------------------------------------
-// 13 channels: spike/block looming, body motion, pads/orbs/portals/slopes looming,
-// and the current game mode / gravity. Loom increases as time-to-contact shrinks.
+// Channel order (must match CHAN_NAMES in fly_dash.py):
+//  0 spike-loom  1 block-loom  2 on-ground  3 rising  4 falling
+//  5 pad-loom    6 orb-loom    7 portal-loom  8 slope-loom
+//  9 mode-ball  10 mode-flying (ship / ufo / wave)  11 gravity-flipped  12 mode-other (robot / spider / swing)
+// "Loom" grows as the time until the next object of that kind shrinks. When gravity is flipped the world is
+// mirrored vertically, so "below me" always means "the way gravity pulls".
 
-float distanceToNext(std::vector<Box> const& objects, float pLeft, float pRight,
-                     float pBottom, float pTop, float reach) {
-    float nearest = std::numeric_limits<float>::infinity();
-    auto it = std::lower_bound(objects.begin(), objects.end(), pLeft - 150.f,
-                               [](Box const& b, float x) { return b.l < x; });
-    for (; it != objects.end() && it->l < pRight + reach; ++it) {
-        if (it->r < pLeft) continue;
-        // Include elevated orbs/portals, but ignore unrelated geometry far above/below the player.
-        if (it->t < pBottom - 180.f || it->b > pTop + 300.f) continue;
-        nearest = std::min(nearest, std::max(0.f, it->l - pRight));
-    }
-    return nearest;
-}
-
-float loomFromDistance(float dist, float speedUnits) {
-    float ttc = dist / speedUnits;
-    return ttc >= kLookAheadSeconds ? 0.f : std::pow(1.f - ttc / kLookAheadSeconds, 2.f);
-}
-
-std::array<float, 13> sense(PlayerObject* p) {
+std::array<float, kChannels> sense(PlayerObject* p) {
     CCRect pr = p->getObjectRect();
-    float pLeft = pr.getMinX(), pRight = pr.getMaxX();
-    float pBottom = pr.getMinY(), pTop = pr.getMaxY();
+    float pLeft = pr.getMinX(), pRight = pr.getMaxX(), pBottom = pr.getMinY(), pTop = pr.getMaxY();
+    bool flipped = p->m_isUpsideDown;
+    if (flipped) {
+        float oldBottom = pBottom;
+        pBottom = -pTop;
+        pTop = -oldBottom;
+    }
+    auto lo = [&](Box const& b) { return flipped ? -b.t : b.b; };  // bottom edge as seen with gravity pointing down
+    auto hi = [&](Box const& b) { return flipped ? -b.b : b.t; };  // top edge
+
     float speedUnits = std::max(1.f, g.speedBps) * kUnitsPerBlock;
     float reach = speedUnits * kLookAheadSeconds + 60.f;
+    constexpr float kInf = std::numeric_limits<float>::infinity();
 
-    float dSpike = distanceToNext(g.hazards, pLeft, pRight, pBottom, pTop, reach);
-    float dBlock = distanceToNext(g.solids, pLeft, pRight, pBottom, pTop, reach);
-    float dPad = distanceToNext(g.pads, pLeft, pRight, pBottom, pTop, reach);
-    float dOrb = distanceToNext(g.orbs, pLeft, pRight, pBottom, pTop, reach);
-    float dPortal = distanceToNext(g.portals, pLeft, pRight, pBottom, pTop, reach);
-    float dSlope = distanceToNext(g.slopes, pLeft, pRight, pBottom, pTop, reach);
+    auto first = [&](std::vector<Box> const& v) {
+        return std::lower_bound(v.begin(), v.end(), pLeft - 150.f, [](Box const& b, float x) { return b.l < x; });
+    };
+
+    float dSpike = kInf, dBlock = kInf;
+    for (auto it = first(g.hazards); it != g.hazards.end() && it->l < pRight + reach; ++it) {
+        if (it->r < pLeft) continue;                              // already behind us
+        if (hi(*it) <= pBottom) continue;                         // we are above it
+        if (lo(*it) >= pTop + 2.f * kUnitsPerBlock) continue;     // way above our head
+        dSpike = std::min(dSpike, std::max(0.f, it->l - pRight));
+    }
+    for (auto it = first(g.solids); it != g.solids.end() && it->l < pRight + reach; ++it) {
+        if (it->r < pLeft) continue;
+        if (hi(*it) <= pBottom + 2.f) continue;  // floor under our feet, not an obstacle
+        if (lo(*it) >= pTop) continue;           // ceiling above us
+        dBlock = std::min(dBlock, std::max(0.f, it->l - pRight));
+    }
+
+    // pads, orbs, portals, ramps: anything of that kind ahead within a generous vertical band
+    auto scanAhead = [&](std::vector<Box> const& v, float below, float above) {
+        float best = kInf;
+        for (auto it = first(v); it != v.end() && it->l < pRight + reach; ++it) {
+            if (it->r < pLeft) continue;
+            if (hi(*it) <= pBottom - below) continue;
+            if (lo(*it) >= pTop + above) continue;
+            best = std::min(best, std::max(0.f, it->l - pRight));
+        }
+        return best;
+    };
+    float dPad = scanAhead(g.pads, 2.f * kUnitsPerBlock, 4.f * kUnitsPerBlock);
+    float dRing = scanAhead(g.rings, 0.3f * kUnitsPerBlock, 0.3f * kUnitsPerBlock);  // only orbs at the cube's own height
+    float dPortal = scanAhead(g.portals, 3.f * kUnitsPerBlock, 5.f * kUnitsPerBlock);
+    float dSlope = scanAhead(g.slopes, -2.f, 0.f);
+
+    auto loom = [&](float dist) {
+        float ttc = dist / speedUnits;
+        return ttc >= kLookAheadSeconds ? 0.f : std::pow(1.f - ttc / kLookAheadSeconds, 2.f);
+    };
 
     float vy = static_cast<float>(p->m_yVelocity);
-    if (p->m_isUpsideDown) vy = -vy;
+    if (flipped) vy = -vy;
     bool grounded = p->m_isOnGround;
-    bool flyingMode = p->m_isShip || p->m_isBird || p->m_isDart;
-    bool otherMode = p->m_isRobot || p->m_isSpider || p->m_isSwing;
-
-    return {
-        loomFromDistance(dSpike, speedUnits),
-        loomFromDistance(dBlock, speedUnits),
-        grounded ? 1.f : 0.f,
-        vy > 0.f ? 1.f : 0.f,
-        (!grounded && vy < 0.f) ? 1.f : 0.f,
-        loomFromDistance(dPad, speedUnits),
-        loomFromDistance(dOrb, speedUnits),
-        loomFromDistance(dPortal, speedUnits),
-        loomFromDistance(dSlope, speedUnits),
-        p->m_isBall ? 1.f : 0.f,
-        flyingMode ? 1.f : 0.f,
-        p->m_isUpsideDown ? 1.f : 0.f,
-        otherMode ? 1.f : 0.f
-    };
+    auto flag = [](bool b) { return b ? 1.f : 0.f; };
+    return {loom(dSpike),
+            loom(dBlock),
+            flag(grounded),
+            flag(vy > 0.f),
+            flag(!grounded && vy < 0.f),
+            loom(dPad),
+            loom(dRing),
+            loom(dPortal),
+            loom(dSlope),
+            flag(p->m_isBall),
+            flag(p->m_isShip || p->m_isBird || p->m_isDart),
+            flag(flipped),
+            flag(p->m_isRobot || p->m_isSpider || p->m_isSwing)};
 }
 
 // ---- reward / punishment -------------------------------------------------------------------------------
@@ -308,12 +407,14 @@ class $modify(FlyBase, GJBaseGameLayer) {
         rewardProgress(pct);
 
         auto f = sense(p);
-        char msg[512];
-        std::snprintf(msg, sizeof msg,
-                      "F %.3f %.3f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f",
-                      dt * 1000.f, pct,
-                      f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
-                      f[8], f[9], f[10], f[11], f[12]);
+        std::string msg;
+        char tmp[64];
+        std::snprintf(tmp, sizeof tmp, "F %.3f %.3f", dt * 1000.f, pct);
+        msg = tmp;
+        for (float v : f) {
+            std::snprintf(tmp, sizeof tmp, " %.4f", v);
+            msg += tmp;
+        }
         std::string reply;
         if (exchange(msg, reply) && reply.rfind("A ", 0) == 0) {
             bool press = reply.size() > 2 && reply[2] == '1';
@@ -356,8 +457,13 @@ class $modify(FlyPlay, PlayLayer) {
 // and the simulation is the same no matter how slow the server is.
 class $modify(FlyScheduler, CCScheduler) {
     void update(float dt) {
-        int fps = static_cast<int>(setting<int64_t>("fixed-fps"));
-        if (fps > 0 && g.net.connected() && enabled() && PlayLayer::get()) dt = 1.f / static_cast<float>(fps);
+        if (g.net.connected() && PlayLayer::get() && enabled()) {
+            int fps = static_cast<int>(setting<int64_t>("fixed-fps"));
+            if (fps > 0) {
+                dt = 1.f / static_cast<float>(fps);
+                if (setting<bool>("realtime-pacing")) paceFrame(fps);
+            }
+        }
         CCScheduler::update(dt);
     }
 };
