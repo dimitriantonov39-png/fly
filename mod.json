@@ -1,0 +1,70 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"version": "v0.2.0",
+	"id": "flydev.fly-brain",
+	"name": "Fly Brain Bridge",
+	"developer": "flydev",
+	"description": "Lets an external fly-brain simulation play levels, and rewards it for new best percentages (bigger reward on harder levels) and punishes deaths.",
+	"settings": {
+		"enabled": {
+			"type": "bool",
+			"default": true,
+			"name": "Enabled",
+			"description": "Let the fly drive the cube. Does nothing if the Python server isn't running."
+		},
+		"host": {
+			"type": "string",
+			"default": "127.0.0.1",
+			"name": "Server host"
+		},
+		"port": {
+			"type": "int",
+			"default": 5555,
+			"min": 1024,
+			"max": 65535,
+			"name": "Server port"
+		},
+		"reward-per-percent": {
+			"type": "float",
+			"default": 1.0,
+			"min": 0.0,
+			"max": 1000.0,
+			"name": "Reward per new percent",
+			"description": "Reward for each NEW percent above the fly's best on this level, before the difficulty multiplier."
+		},
+		"difficulty-power": {
+			"type": "float",
+			"default": 1.0,
+			"min": 0.0,
+			"max": 3.0,
+			"name": "Difficulty power",
+			"description": "Multiplier = (1 + stars) ^ this. 0 = every level pays the same, 1 = linear, 2 = demons pay a lot more."
+		},
+		"unrated-stars": {
+			"type": "float",
+			"default": 1.0,
+			"min": 0.0,
+			"max": 10.0,
+			"name": "Stars assumed for unrated levels"
+		},
+		"death-penalty": {
+			"type": "float",
+			"default": 20.0,
+			"min": 0.0,
+			"max": 1000.0,
+			"name": "Death penalty",
+			"description": "Punishment on death, scaled by how early it happened: penalty * (1 - percent/100)."
+		},
+		"fixed-fps": {
+			"type": "int",
+			"default": 60,
+			"min": 0,
+			"max": 1000,
+			"name": "Fixed game FPS (lockstep)",
+			"description": "Forces a fixed time step while the fly is connected so the game waits for the brain every frame. 0 = off."
+		}
+	}
+}
